@@ -25,6 +25,8 @@ const OUTGOING_MIN_INTERVAL_MS = 1600;
 export class TwitchChatClient {
   private socket: WebSocket | undefined;
   private stopped = false;
+  private interruptedAt: number | undefined;
+  private lastMessageAt: number | undefined;
   private outgoingQueue: string[] = [];
   private sendTimer: ReturnType<typeof setInterval> | undefined;
   private unsubscribeReply: (() => void) | undefined;
@@ -63,27 +65,36 @@ export class TwitchChatClient {
       socket.send(`NICK ${this.cfg.botUsername}`);
       socket.send(`JOIN #${this.cfg.channelLogin}`);
       logger.info('twitch-chat', `Подключен к чату канала #${this.cfg.channelLogin}`);
+      if (this.interruptedAt !== undefined) {
+        logger.info('twitch-chat', `WebSocket чата восстановлен за ${((Date.now() - this.interruptedAt) / 1000).toFixed(1)} сек.`);
+        this.interruptedAt = undefined;
+      }
     });
 
     socket.addEventListener('message', (event: MessageEvent) => {
+      this.lastMessageAt = Date.now();
       const raw = String(event.data);
       for (const line of raw.split('\r\n')) {
         if (line) this.handleLine(line);
       }
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (event) => {
       if (!this.stopped) {
+        this.interruptedAt ??= Date.now();
+        const lastMessage = this.lastMessageAt === undefined ? 'ещё не получено' : new Date(this.lastMessageAt).toISOString();
         logger.warn(
           'twitch-chat',
-          `Соединение с чатом разорвано, переподключение через ${RECONNECT_DELAY_MS / 1000} сек.`,
+          `Соединение с чатом разорвано (код ${event.code}, причина: ${event.reason || 'не указана'}). ` +
+          `Последнее сообщение: ${lastMessage}. Повтор через ${RECONNECT_DELAY_MS / 1000} сек.`,
         );
         setTimeout(() => void this.openSocket(), RECONNECT_DELAY_MS);
       }
     });
 
-    socket.addEventListener('error', () => {
-      logger.error('twitch-chat', 'Ошибка WebSocket-соединения с чатом');
+    socket.addEventListener('error', (event) => {
+      const detail = event as ErrorEvent;
+      logger.error('twitch-chat', 'Ошибка WebSocket-соединения с чатом', detail.error ?? detail.message);
     });
   }
 

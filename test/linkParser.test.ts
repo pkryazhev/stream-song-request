@@ -81,8 +81,8 @@ test('распознаёт короткую ссылку Яндекс Музык
   assert.deepEqual(result, { type: 'yandex', trackId: '38633712' });
 });
 
-test('ссылка на альбом Яндекс Музыки без трека — невалидная', () => {
-  assert.deepEqual(parseRequestLink('https://music.yandex.ru/album/5307396'), { type: 'invalid' });
+test('распознаёт ссылку на альбом Яндекс Музыки без трека', () => {
+  assert.deepEqual(parseRequestLink('https://music.yandex.kz/album/5307396?utm_source=web'), { type: 'yandex-album' });
 });
 
 test('отсекает невидимый юникод-"хвост" после id в shorts', () => {

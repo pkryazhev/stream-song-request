@@ -4,30 +4,27 @@ import { eventBus } from '../src/core/eventBus.ts';
 import { TwitchEventSubClient, type SocketLike } from '../src/integrations/twitch/eventSubClient.ts';
 import { parseEventSubMessage, toRewardRedeemedEvent } from '../src/integrations/twitch/eventSubMessages.ts';
 import type { RewardRedeemedEvent } from '../src/core/events.ts';
+import { initDb } from '../src/db/index.ts';
+import { countPending, findQueuedRedemption } from '../src/db/musicQueue.ts';
+import { startPointsRequestMode } from '../src/music/pointsMode.ts';
 
-class FakeSocket implements SocketLike {
+class FakeSocket extends EventTarget implements SocketLike {
   closed = false;
   readonly url: string;
-  private readonly listeners = new Map<string, Array<(event?: { data: unknown }) => void>>();
 
   constructor(url: string) {
+    super();
     this.url = url;
-  }
-
-  addEventListener(type: string, listener: (event?: { data: unknown }) => void): void {
-    const list = this.listeners.get(type) ?? [];
-    list.push(listener);
-    this.listeners.set(type, list);
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const l of this.listeners.get('close') ?? []) l();
+    this.dispatchEvent(new CloseEvent('close'));
   }
 
   receive(message: unknown): void {
-    for (const l of this.listeners.get('message') ?? []) l({ data: JSON.stringify(message) });
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
   }
 }
 
@@ -183,4 +180,75 @@ test('parseEventSubMessage: мусор и незнакомые типы — "oth
 test('toRewardRedeemedEvent: без обязательных полей — null', () => {
   assert.equal(toRewardRedeemedEvent({ id: 'x' }), null);
   assert.equal(toRewardRedeemedEvent(null), null);
+});
+
+test('после обрыва сверка восстанавливает заказы и не дублирует уведомления EventSub', async (t) => {
+  initDb(':memory:');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sockets: FakeSocket[] = [];
+  t.mock.method(globalThis, 'WebSocket', function (url: string) {
+    const socket = new FakeSocket(url);
+    sockets.push(socket);
+    return socket;
+  });
+
+  const live = redemptionNotification('live');
+  const missed = redemptionNotification('missed').payload.event;
+  let outstanding: (typeof missed)[] = [];
+  let lists = 0;
+  let youtubeLookups = 0;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/oauth2/validate') return Response.json({ user_id: 'broadcaster-1' });
+    if (url.pathname.endsWith('/custom_rewards')) {
+      return Response.json({ data: [{ id: 'reward-1', title: 'Заказ музыки' }] });
+    }
+    if (url.pathname.endsWith('/subscriptions')) return Response.json({}, { status: 202 });
+    if (url.pathname.endsWith('/redemptions') && init?.method === 'GET') {
+      lists++;
+      return Response.json({ data: outstanding });
+    }
+    if (url.hostname === 'www.googleapis.com') {
+      youtubeLookups++;
+      return Response.json({
+        items: [{ snippet: { title: 'Video', channelTitle: 'Channel' }, contentDetails: { duration: 'PT3M' } }],
+      });
+    }
+    throw new Error(`Неожиданный запрос в тесте: ${url.pathname}`);
+  };
+  const getAccessToken = async () => 'token';
+  const mode = await startPointsRequestMode({
+    api: { clientId: 'client', broadcasterId: 'broadcaster-1', getAccessToken },
+    reward: { title: 'Заказ музыки', cost: 500, prompt: 'ссылка' },
+    request: {
+      commandName: '!sr', minFollowerDays: 0, maxYoutubeDurationSec: 600, youtubeApiKey: 'key',
+      twitchClientId: 'client', twitchBroadcasterId: 'broadcaster-1', getTwitchAccessToken: getAccessToken,
+    },
+    privilegeMode: false,
+  }, fetchImpl);
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    sockets[0].receive(welcome('session-1'));
+    await flush();
+    assert.equal(lists, 1);
+    assert.equal(countPending(), 0);
+
+    sockets[0].close();
+    outstanding = [missed, live.payload.event];
+    t.mock.timers.tick(5_000);
+    sockets[1].receive(welcome('session-2'));
+    sockets[1].receive(live);
+    await flush();
+    assert.equal(lists, 2);
+    assert.equal(youtubeLookups, 2);
+    assert.equal(countPending(), 2);
+    assert.equal(findQueuedRedemption(missed.id)?.requestedByLogin, missed.user_login);
+
+    sockets[1].receive(redemptionNotification('missed'));
+    await flush();
+    assert.equal(countPending(), 2);
+    assert.equal(youtubeLookups, 2);
+  } finally {
+    await mode.stop();
+  }
 });

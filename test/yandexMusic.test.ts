@@ -188,12 +188,24 @@ test('заказ по ссылке Яндекс Музыки ставится в
   }
 });
 
+test('ссылка на альбом Яндекс Музыки получает подсказку скопировать ссылку на трек', async () => {
+  const { replies, unsubscribe } = collectReplies();
+  try {
+    const { fetchImpl } = fakeYandexFetch({ fullDownload: true });
+    await handleChatMessage(msg('!sr https://music.yandex.kz/album/4334777?utm_source=web'), cfg, fetchImpl);
+    assert.match(replies[0], /это ссылка на альбом.*скопируй ссылку на него/);
+    assert.equal(peekNextPending(), undefined);
+  } finally {
+    unsubscribe();
+  }
+});
+
 test('трек Яндекс Музыки без полного доступа (нет Плюса) — отказ, в очередь не попадает', async () => {
   const { replies, unsubscribe } = collectReplies();
   try {
     const { fetchImpl } = fakeYandexFetch({ fullDownload: false });
     await handleChatMessage(msg('!sr https://music.yandex.ru/track/38633712'), cfg, fetchImpl);
-    assert.match(replies[0], /недоступен для прослушивания/);
+    assert.match(replies[0], /недоступен для прослушивания.*Попробуй другую версию/);
     assert.equal(peekNextPending(), undefined);
   } finally {
     unsubscribe();

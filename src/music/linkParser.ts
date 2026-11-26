@@ -9,6 +9,7 @@ export type ParsedRequestLink =
   | { type: 'youtube'; videoId: string }
   | { type: 'spotify'; trackId: string }
   | { type: 'yandex'; trackId: string }
+  | { type: 'yandex-album' }
   | { type: 'invalid' };
 
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com']);
@@ -95,6 +96,7 @@ export function parseRequestLink(raw: string): ParsedRequestLink {
   if (YANDEX_MUSIC_HOST_RE.test(host)) {
     // /album/<albumId>/track/<trackId> и более новый короткий /track/<trackId>
     const match = url.pathname.match(/^(?:\/album\/\d+)?\/track\/(\d+)/);
+    if (/^\/album\/\d+\/?$/.test(url.pathname)) return { type: 'yandex-album' };
     return match ? { type: 'yandex', trackId: match[1] } : { type: 'invalid' };
   }
 

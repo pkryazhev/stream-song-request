@@ -8,7 +8,7 @@ import {
 } from '../src/music/pointsRequestHandler.ts';
 import { handleChatMessage, type RequestHandlerConfig } from '../src/music/requestHandler.ts';
 import { initDb } from '../src/db/index.ts';
-import { peekNextPending } from '../src/db/musicQueue.ts';
+import { countPending, peekNextPending } from '../src/db/musicQueue.ts';
 import { resetSpotifyAppTokenCache } from '../src/music/spotifyAuth.ts';
 import { setRequestsPaused } from '../src/music/requestsGate.ts';
 import type { RewardRedeemedEvent } from '../src/core/events.ts';
@@ -31,8 +31,9 @@ test('VK points request waits for playback; unavailable video refunds immediatel
       if (!available) throw new Error('Видео недоступно');
       return { title: 'VK', author: 'Channel', durationSec: 180 };
     } };
-    await handleRedemption(makeRedemption({ userInput: 'https://vkvideo.ru/video-1_2' }), cfg);
-    assert.deepEqual(statuses, available ? [] : [{ id: 'red-1', status: 'CANCELED' }]);
+    const id = available ? 'red-1' : 'red-2';
+    await handleRedemption(makeRedemption({ redemptionId: id, userInput: 'https://vkvideo.ru/video-1_2' }), cfg);
+    assert.deepEqual(statuses, available ? [] : [{ id, status: 'CANCELED' }]);
     if (available) assert.equal(peekNextPending()?.redemption?.redemptionId, 'red-1');
   }
 });
@@ -194,12 +195,12 @@ test('непредвиденная ошибка при обработке (на�
   }
 });
 
-test('не удалось сменить статус в Twitch — в чате честно сказано, что баллы вернут вручную', async () => {
+test('если Twitch не подтвердил возврат, бот сообщает о повторе', async () => {
   const { replies, unsubscribe } = collectReplies();
   const { cfg } = makeCfg({ failStatusUpdate: true });
   try {
     await handleRedemption(makeRedemption({ userInput: 'включи битлз' }), cfg, fakeFetch({ followedDaysAgo: 10 }));
-    assert.match(replies[0], /стример вернёт их вручную/);
+    assert.match(replies[0], /Бот попробует ещё раз/);
   } finally {
     unsubscribe();
   }
@@ -291,15 +292,31 @@ test('Privilege-режим: ошибка проверки роли не меша
   }
 });
 
-test('Privilege-режим: не удалось вернуть баллы модератору — в чате сказано, что вернут вручную', async () => {
+test('Privilege-режим: задержка возврата баллов модератору', async () => {
   const { replies, unsubscribe } = collectReplies();
   const { cfg } = makeCfg({ failStatusUpdate: true, isPrivileged: async () => true });
   try {
     await handleRedemption(makeRedemption(), cfg, fakeFetch({ followedDaysAgo: 10, youtubeDurationIso: 'PT3M0S' }));
-    assert.match(replies[0], /трек добавлен в очередь.*стример вернёт их вручную/s);
+    assert.match(replies[0], /трек добавлен в очередь.*Бот попробует ещё раз/s);
   } finally {
     unsubscribe();
   }
+});
+
+test('повторная сверка возвращает баллы за бесплатный заказ один раз и без повторной постановки', async () => {
+  const { cfg, statuses } = makeCfg({ failStatusUpdate: true, isPrivileged: async () => true });
+  const redemption = makeRedemption();
+  await handleRedemption(redemption, cfg, fakeFetch({ followedDaysAgo: 10, youtubeDurationIso: 'PT3M0S' }));
+  assert.equal(countPending(), 1);
+  assert.equal(peekNextPending()?.redemption?.free, true);
+
+  const retry = makeCfg();
+  const noFetch: typeof fetch = async () => { throw new Error('Заказ уже обработан'); };
+  await handleRedemption(redemption, retry.cfg, noFetch);
+  await handleRedemption(redemption, retry.cfg, noFetch);
+  assert.equal(countPending(), 1);
+  assert.deepEqual(statuses, []);
+  assert.deepEqual(retry.statuses, [{ id: redemption.redemptionId, status: 'CANCELED' }]);
 });
 
 test('registerPointsRequestHandler подключает обработчик к событию channel_points.redeemed', async () => {
