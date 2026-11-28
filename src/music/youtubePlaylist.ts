@@ -1,5 +1,5 @@
 import { timedFetch } from './playbackPolicy.ts';
-import { parseIso8601DurationToSeconds } from './youtubeProvider.ts';
+import { fetchYoutubeApiJson, parseIso8601DurationToSeconds } from './youtubeProvider.ts';
 import type { NewDefaultTrack } from '../db/defaultTracks.ts';
 
 interface PlaylistPage {
@@ -38,11 +38,7 @@ export async function fetchYoutubePlaylistTracks(
   async function request<T>(endpoint: string, params: Record<string, string>): Promise<T> {
     const url = new URL(`https://www.googleapis.com/youtube/v3/${endpoint}`);
     for (const [key, value] of Object.entries({ ...params, key: apiKey })) url.searchParams.set(key, value);
-    const response = await fetchImpl(url);
-    if (!response.ok) {
-      throw new Error(`YouTube ${endpoint}: HTTP ${response.status}. Проверь API-ключ и доступ к плейлисту (публичный или по ссылке).`);
-    }
-    return response.json();
+    return fetchYoutubeApiJson<T>(url, fetchImpl);
   }
 
   const ids: string[] = [];

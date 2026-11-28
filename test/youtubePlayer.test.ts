@@ -236,6 +236,20 @@ test('spawnYtdlpMpvPipeline: если yt-dlp не смог скачать ауд
   await assert.rejects(() => session.finished, /не смог скачать аудио[\s\S]*Sign in to confirm/);
 });
 
+test('YouTube download reports the failed CDN hostname without exposing URL parameters', async () => {
+  const ytdlpArgs = ['-e', `console.error('https://rr1.googlevideo.com/videoplayback?sig=secret: connection reset'); process.exitCode = 1;`];
+  const mpvArgs = ['-e', 'setTimeout(() => process.exit(0), 200)'];
+  const session = spawnYtdlpMpvPipeline(
+    process.execPath, ytdlpArgs, process.execPath, mpvArgs, undefined, undefined,
+    'https://www.youtube.com/watch?v=abcdefghijk',
+  );
+  await assert.rejects(session.finished, (error: Error) => {
+    assert.match(error.message, /Запрос к rr1\.googlevideo\.com не выполнился\. Проверьте интернет-соединение/);
+    assert.doesNotMatch(error.message, /sig=secret/);
+    return true;
+  });
+});
+
 test('spawnYtdlpMpvPipeline: если mpv упал с ошибкой (yt-dlp успешен) — finished отклоняется с выводом mpv', async () => {
   const ytdlpArgs = ['-e', 'process.stdout.write("fake audio bytes"); process.exit(0)'];
   const mpvArgs = ['-e', 'process.stderr.write("mpv: не смог проиграть"); process.exit(2)'];

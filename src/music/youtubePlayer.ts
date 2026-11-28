@@ -354,6 +354,9 @@ export function playYoutubeUrl(
   const ytdlpPath = resolveYtdlpPath(options);
   const ytdlpOptions = withAbsoluteCookiesFile(options);
   mkdirSync(YTDLP_WORK_DIR, { recursive: true });
+  const logRetry = (error: unknown, attempt: number): void => {
+    logger.warn('playback', `YouTube ${videoUrl}. Попытка ${attempt}/${YOUTUBE_PLAYBACK_ATTEMPTS} не удалась, повторяю.\n${String(error)}`);
+  };
   const spawnAttempt = (infoJsonPath: string | null): PlaybackSession =>
     spawnYtdlpMpvPipeline(
       ytdlpPath,
@@ -362,12 +365,13 @@ export function playYoutubeUrl(
       buildMpvStdinArgs(options),
       YTDLP_WORK_DIR,
       options.volumeControl,
+      videoUrl,
     );
   if (!preloaded) {
-    return withRetryBeforeAudio(() => spawnAttempt(null), YOUTUBE_PLAYBACK_ATTEMPTS, 1000);
+    return withRetryBeforeAudio(() => spawnAttempt(null), YOUTUBE_PLAYBACK_ATTEMPTS, 1000, logRetry);
   }
   const session = startWhenReady(preloaded.infoJsonPath, (infoJsonPath) =>
-    withRetryBeforeAudio((attempt) => spawnAttempt(attempt === 1 ? infoJsonPath : null), YOUTUBE_PLAYBACK_ATTEMPTS, 1000),
+    withRetryBeforeAudio((attempt) => spawnAttempt(attempt === 1 ? infoJsonPath : null), YOUTUBE_PLAYBACK_ATTEMPTS, 1000, logRetry),
   );
   void session.finished.catch(() => {}).finally(() => preloaded.cancel());
   return { ...session, stop: () => { preloaded.cancel(); session.stop(); } };
@@ -411,12 +415,12 @@ export function preloadYoutubeInfo(videoUrl: string, options: YoutubePlaybackOpt
       logger.warn('playback', `Не удалось заранее разобрать ${videoUrl} — трек запустится как обычно: ${err.message}`);
       resolve(null);
     });
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       if (cancelled) return resolve(null);
       if (code !== 0) {
         logger.warn(
           'playback',
-          `Не удалось заранее разобрать ${videoUrl} (код ${code}) — трек запустится как обычно\n${stderr.trim()}`,
+          `Не удалось заранее разобрать ${videoUrl} (код ${code}) — трек запустится как обычно\n${formatYtdlpFailure(stderr)}`,
         );
         return resolve(null);
       }
@@ -508,7 +512,12 @@ const YOUTUBE_PLAYBACK_ATTEMPTS = 3;
  * заново с начала. Сессии без audioStarted не повторяются вообще.
  * Экспортировано отдельно ради юнит-тестов.
  */
-export function withRetryBeforeAudio(start: (attempt: number) => PlaybackSession, attempts: number, retryDelayMs = 0): PlaybackSession {
+export function withRetryBeforeAudio(
+  start: (attempt: number) => PlaybackSession,
+  attempts: number,
+  retryDelayMs = 0,
+  onRetry?: (error: unknown, attempt: number) => void,
+): PlaybackSession {
   let stopped = false;
   let current: PlaybackSession;
   let resolveConfirmed!: () => void;
@@ -535,6 +544,7 @@ export function withRetryBeforeAudio(start: (attempt: number) => PlaybackSession
     } catch (err) {
       if (stopped || started || !current.audioStarted || attempt >= attempts) throw err;
       if (/ENOENT|отклонила токен|только превью|video unavailable|private video|has been removed/i.test(String(err))) throw err;
+      onRetry?.(err, attempt);
       if (retryDelayMs > 0) await new Promise<void>((resolve) => { wakeRetry = resolve; retryTimer = setTimeout(resolve, retryDelayMs); });
       if (stopped) return;
       return run(attempt + 1);
@@ -557,6 +567,17 @@ export function withRetryBeforeAudio(start: (attempt: number) => PlaybackSession
   };
 }
 
+function formatYtdlpFailure(stderr: string): string {
+  const details = stderr.trim().replace(/(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi, '$1');
+  const networkLine = details.split(/\r?\n/).find((line) =>
+    /timed? ?out|timeout|connection (?:reset|refused|aborted)|remote end closed|network is unreachable|getaddrinfo|name resolution|name or service not known|certificate verify failed|unable to connect|ECONNRESET|ENOTFOUND/i.test(line),
+  );
+  if (!networkLine) return details;
+  const address = networkLine.match(/(?:host=|https?:\/\/)[('"]*((?:[\w-]+\.)+[\w-]+)/i)?.[1];
+  const request = address ? `Запрос к ${address}` : 'Сетевой запрос yt-dlp';
+  return `${request} не выполнился. Проверьте интернет-соединение и настройки раздельного туннелирования VPN.\n${details}`;
+}
+
 /**
  * Соединяет процесс yt-dlp (скачивает аудио, пишет сырые байты в stdout) с
  * процессом mpv (читает их из stdin и проигрывает) — см. playYoutubeUrl,
@@ -571,6 +592,7 @@ export function spawnYtdlpMpvPipeline(
   mpvArgs: string[],
   ytdlpCwd?: string,
   volumeControl?: MpvVolume,
+  youtubeUrl?: string,
 ): PlaybackSession {
   const ytdlp = spawn(ytdlpPath, ytdlpArgs, { stdio: ['ignore', 'pipe', 'pipe'], cwd: ytdlpCwd });
   const control = volumeControl?.prepare(mpvArgs);
@@ -606,16 +628,19 @@ export function spawnYtdlpMpvPipeline(
   // ошибка самого yt-dlp (ненулевой код) означает реальный сбой — если он
   // вышел с 0, это значит "аудио полностью докачано", а не "воспроизведение
   // не удалось".
-  let ytdlpFailed = false;
+  let ytdlpFailure: string | undefined;
+  const ytdlpStderrClosed = new Promise<void>((resolve) => {
+    ytdlp.stderr.once('close', resolve);
+  });
   const ytdlpDone = new Promise<void>((resolve) => {
     ytdlp.on('exit', (code) => {
       if (!stopped && code !== 0 && code !== null) {
-        ytdlpFailed = true;
+        ytdlpFailure ??= `код выхода ${code}`;
       }
       resolve();
     });
-    ytdlp.on('error', () => {
-      ytdlpFailed = true;
+    ytdlp.on('error', (error) => {
+      ytdlpFailure = error.message;
       resolve();
     });
   });
@@ -623,15 +648,16 @@ export function spawnYtdlpMpvPipeline(
   const finished = new Promise<void>((resolve, reject) => {
     mpv.on('exit', (code) => {
       if (ytdlp.exitCode === null && (stopped || code !== 0)) killProcess(ytdlp);
-      void ytdlpDone.then(() => {
+      void Promise.all([ytdlpDone, ytdlpStderrClosed]).then(() => {
         if (stopped) {
           resolve();
           return;
         }
-        if (ytdlpFailed) {
-          const details = ytdlpStderr.trim();
+        if (ytdlpFailure) {
+          const details = youtubeUrl ? formatYtdlpFailure(ytdlpStderr) : ytdlpStderr.trim();
           const suffix = details ? `\n--- вывод "${ytdlpPath}" ---\n${details}` : ' (без вывода в stdout/stderr)';
-          reject(new Error(`Процесс "${ytdlpPath}" не смог скачать аудио${suffix}`));
+          const track = youtubeUrl ? ` для ${youtubeUrl}` : '';
+          reject(new Error(`Процесс "${ytdlpPath}" не смог скачать аудио${track} (${ytdlpFailure})${suffix}`));
           return;
         }
         if (code === 0 || code === null) {
