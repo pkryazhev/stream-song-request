@@ -9,12 +9,11 @@ export interface EventSubClientConfig {
   rewardId: string;
   /** Токен стримера со скоупом channel:manage:redemptions (или channel:read:redemptions). */
   getAccessToken: () => Promise<string>;
+  onReady?: () => void;
 }
 
 /** Минимум WebSocket, который нужен клиенту — чтобы в тестах подставлять фейковый сокет. */
-export interface SocketLike {
-  addEventListener(type: 'open' | 'close' | 'error', listener: () => void): void;
-  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
+export interface SocketLike extends Pick<EventTarget, 'addEventListener'> {
   close(): void;
 }
 
@@ -29,6 +28,7 @@ const SUBSCRIBE_FAILURE_RETRY_MS = 60_000;
 // Twitch шлёт keepalive раз в keepalive_timeout_seconds, если других
 // сообщений нет — даём небольшой запас на сетевые задержки.
 const KEEPALIVE_GRACE_MS = 5000;
+const WELCOME_TIMEOUT_MS = 15_000;
 // Twitch может доставить одно и то же событие повторно — помним последние id.
 const SEEN_MESSAGE_IDS_LIMIT = 500;
 
@@ -52,6 +52,8 @@ export class TwitchEventSubClient {
   private keepaliveTimeoutMs = 10_000 + KEEPALIVE_GRACE_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private nextReconnectDelayMs = RECONNECT_DELAY_MS;
+  private lastMessageAt: number | undefined;
+  private interruptedAt: number | undefined;
   private readonly seenMessageIds = new Set<string>();
   private readonly cfg: EventSubClientConfig;
   private readonly fetchImpl: typeof fetch;
@@ -96,33 +98,45 @@ export class TwitchEventSubClient {
   private open(url: string, needsSubscription: boolean): void {
     const socket = this.createSocket(url);
     this.socket = socket;
+    this.armKeepaliveWatchdog(WELCOME_TIMEOUT_MS);
 
     socket.addEventListener('message', (event) => {
-      if (socket === this.socket) this.armKeepaliveWatchdog();
-      this.handleMessage(socket, String(event.data), needsSubscription);
+      if (socket !== this.socket && socket !== this.retiringSocket) return;
+      if (socket === this.socket) {
+        this.lastMessageAt = Date.now();
+        this.armKeepaliveWatchdog();
+      }
+      this.handleMessage(socket, String((event as MessageEvent).data), needsSubscription);
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (event) => {
       // Закрытие старого соединения после session_reconnect или при
       // disconnect() — штатная ситуация, переподключаться не нужно.
       if (this.stopped || socket !== this.socket) return;
+      this.interruptedAt ??= Date.now();
       this.socket = undefined;
       clearTimeout(this.keepaliveTimer);
       const delay = this.nextReconnectDelayMs;
       this.nextReconnectDelayMs = RECONNECT_DELAY_MS;
-      logger.warn('twitch-eventsub', `Соединение EventSub разорвано, переподключение через ${delay / 1000} сек.`);
+      const { code, reason } = event as CloseEvent;
+      logger.warn('twitch-eventsub',
+        `Соединение EventSub разорвано (код ${code ?? 'неизвестен'}, причина: ${reason || 'не указана'}). ` +
+        `Последнее сообщение: ${this.lastMessageTime()}. Повтор через ${delay / 1000} сек.`);
       this.reconnectTimer = setTimeout(() => {
         if (!this.stopped) this.openFresh();
       }, delay);
     });
 
-    socket.addEventListener('error', () => {
-      logger.error('twitch-eventsub', 'Ошибка WebSocket-соединения EventSub');
+    socket.addEventListener('error', (event) => {
+      if (socket !== this.socket) return;
+      const detail = event as ErrorEvent;
+      logger.error('twitch-eventsub', `Ошибка WebSocket-соединения EventSub. Последнее сообщение: ${this.lastMessageTime()}`, detail.error ?? detail.message);
     });
   }
 
   private handleMessage(socket: SocketLike, raw: string, needsSubscription: boolean): void {
     const msg = parseEventSubMessage(raw);
+    if (socket !== this.socket && msg.type !== 'notification') return;
 
     switch (msg.type) {
       case 'welcome':
@@ -134,6 +148,7 @@ export class TwitchEventSubClient {
           this.retiringSocket?.close();
           this.retiringSocket = undefined;
           logger.info('twitch-eventsub', 'Переподключение EventSub по запросу Twitch выполнено');
+          this.notifyReady();
         }
         return;
 
@@ -171,13 +186,26 @@ export class TwitchEventSubClient {
     }
   }
 
-  private armKeepaliveWatchdog(): void {
+  private lastMessageTime(): string {
+    return this.lastMessageAt === undefined ? 'ещё не получено' : new Date(this.lastMessageAt).toISOString();
+  }
+
+  private notifyReady(): void {
+    if (this.interruptedAt !== undefined) {
+      logger.info('twitch-eventsub', `Подписка восстановлена за ${((Date.now() - this.interruptedAt) / 1000).toFixed(1)} сек.`);
+      this.interruptedAt = undefined;
+    }
+    this.cfg.onReady?.();
+  }
+
+  private armKeepaliveWatchdog(timeoutMs = this.keepaliveTimeoutMs): void {
     clearTimeout(this.keepaliveTimer);
     this.keepaliveTimer = setTimeout(() => {
       if (this.stopped) return;
-      logger.warn('twitch-eventsub', 'От EventSub давно нет сообщений (даже keepalive) — переподключаюсь');
+      this.interruptedAt ??= Date.now();
+      logger.warn('twitch-eventsub', `Истёк таймер ожидания EventSub (${timeoutMs / 1000} сек.). Последнее сообщение: ${this.lastMessageTime()}. Переподключаюсь`);
       this.openFresh();
-    }, this.keepaliveTimeoutMs);
+    }, timeoutMs);
   }
 
   private rememberMessageId(id: string): void {
@@ -209,7 +237,9 @@ export class TwitchEventSubClient {
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}: ${await res.text().catch(() => '')}`);
       }
+      if (socket !== this.socket || this.stopped) return;
       logger.info('twitch-eventsub', 'Подписка на активации награды за баллы канала оформлена');
+      this.notifyReady();
     } catch (err) {
       logger.error(
         'twitch-eventsub',

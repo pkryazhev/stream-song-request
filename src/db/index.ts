@@ -46,9 +46,20 @@ export function initDb(path: string): void {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS redemption_decisions (
+      redemption_id TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      synced INTEGER NOT NULL DEFAULT 0
+    );
   `);
   const columns = db.prepare('PRAGMA table_info(song_requests)').all() as { name: string }[];
   if (!columns.some((c) => c.name === 'redemption_json')) db.exec('ALTER TABLE song_requests ADD COLUMN redemption_json TEXT');
+  db.exec(`CREATE INDEX IF NOT EXISTS song_requests_redemption_id
+    ON song_requests (json_extract(redemption_json, '$.redemptionId'))`);
+  // После сбоя плеер уже не воспроизводит предыдущий заказ. Сверка с Twitch
+  // применит сохранённое решение или вернёт баллы за прерванный заказ.
+  db.exec(`UPDATE song_requests SET status = 'done' WHERE status = 'playing' AND redemption_json IS NOT NULL`);
 }
 
 /** Доступ к общему инстансу БД для остальных модулей (db/musicQueue.ts и т.п.). */

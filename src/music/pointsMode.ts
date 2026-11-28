@@ -22,6 +22,7 @@ import type { RewardRedeemedEvent } from '../core/events.ts';
 // id награды, созданной приложением, — по нему она находится при следующих
 // запусках, даже если её переименовали в панели Twitch.
 const REWARD_ID_SETTING = 'points.reward_id';
+const RECONCILE_INTERVAL_MS = 60_000;
 
 export interface PointsModeConfig {
   api: ChannelPointsApiConfig;
@@ -44,10 +45,7 @@ export interface PointsModeHandle {
  *  1. проверяет, что токен выдан именно стримером (иначе Twitch отвечает 403
  *     на всё подряд, и понять причину по логу было бы сложно);
  *  2. находит награду приложения (по сохранённому id) или создаёт её (см. ensureReward);
- *  3. отклоняет с возвратом баллов активации, которые "зависли", пока
- *     приложение не работало (например, после падения) — обработать их
- *     задним числом уже нельзя, а без этого баллы зрителей пропали бы;
- *  4. подписывается на новые активации через EventSub.
+ *  3. подписывается на активации через EventSub и сверяет незавершённые заказы через Helix.
  */
 export async function startPointsRequestMode(cfg: PointsModeConfig, fetchImpl: typeof fetch = timedFetch): Promise<PointsModeHandle> {
   const token = await getTokenInfo(await cfg.api.getAccessToken(), fetchImpl);
@@ -93,26 +91,6 @@ export async function startPointsRequestMode(cfg: PointsModeConfig, fetchImpl: t
   };
   eventBus.on('channel_points.redeemed', onRedeemed);
 
-  try {
-    const stale = await listUnfulfilledRedemptions(cfg.api, rewardId, fetchImpl);
-    if (stale.length > 0) {
-      await updateRedemptionStatus(
-        cfg.api,
-        rewardId,
-        stale.map((r) => r.id),
-        'CANCELED',
-        fetchImpl,
-      );
-      logger.warn(
-        'music',
-        `Отклонено с возвратом баллов ${stale.length} необработанных заказов, сделанных, пока приложение не работало: ` +
-          stale.map((r) => `${r.userName} ("${r.userInput}")`).join(', '),
-      );
-    }
-  } catch (err) {
-    logger.error('music', 'Не удалось вернуть баллы за заказы, сделанные, пока приложение не работало', err);
-  }
-
   const unregister = registerPointsRequestHandler(
     {
       request: cfg.request,
@@ -123,20 +101,58 @@ export async function startPointsRequestMode(cfg: PointsModeConfig, fetchImpl: t
     fetchImpl,
   );
 
+  let stopped = false;
+  let reconciling = false;
+  const reconcile = async (): Promise<void> => {
+    if (stopped || reconciling) return;
+    reconciling = true;
+    try {
+      const outstanding = await listUnfulfilledRedemptions(cfg.api, rewardId, fetchImpl);
+      if (stopped) return;
+      if (outstanding.length > 0) {
+        logger.info('music', `Сверка с Twitch: незавершённых активаций ${outstanding.length}`);
+      }
+      for (const redemption of outstanding) {
+        if (!redemption.userId || !redemption.userLogin) {
+          logger.warn('music', `Сверка с Twitch: нет данных зрителя для активации ${redemption.id}`);
+          continue;
+        }
+        eventBus.emit('channel_points.redeemed', {
+          redemptionId: redemption.id,
+          rewardId,
+          rewardTitle: redemption.rewardTitle || rewardTitle,
+          userId: redemption.userId,
+          userLogin: redemption.userLogin,
+          userName: redemption.userName || redemption.userLogin,
+          userInput: redemption.userInput,
+        });
+      }
+    } catch (err) {
+      if (!stopped) logger.error('music', 'Не удалось сверить очередь награды Twitch', err);
+    } finally {
+      reconciling = false;
+    }
+  };
+
   const client = new TwitchEventSubClient(
     {
       clientId: cfg.api.clientId,
       broadcasterId: cfg.api.broadcasterId,
       rewardId,
       getAccessToken: cfg.api.getAccessToken,
+      onReady: () => void reconcile(),
     },
     fetchImpl,
   );
   client.connect();
+  const reconcileTimer = setInterval(() => void reconcile(), RECONCILE_INTERVAL_MS);
+  reconcileTimer.unref();
 
   return {
     getRewardTitle: () => rewardTitle,
     async stop() {
+      stopped = true;
+      clearInterval(reconcileTimer);
       client.disconnect();
       unregister();
       eventBus.off('channel_points.redeemed', onRedeemed);

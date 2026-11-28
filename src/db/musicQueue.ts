@@ -2,7 +2,7 @@ import { getDb } from './index.ts';
 import type { SongProvider } from '../core/events.ts';
 
 export interface NewSongRequest {
-  redemption?: import('../core/events.ts').RewardRedeemedEvent;
+  redemption?: import('../core/events.ts').RewardRedeemedEvent & { free?: boolean };
   provider: SongProvider;
   externalId: string;
   /** Что именно передавать в плеер: spotify:track:... для Spotify либо URL для mpv/YouTube. */
@@ -90,6 +90,14 @@ export function peekNextPending(): QueuedSongRequest | undefined {
   const row = getDb()
     .prepare(`SELECT * FROM song_requests WHERE status = 'pending' ORDER BY id ASC LIMIT 1`)
     .get() as SongRequestRow | undefined;
+  return row ? rowToRequest(row) : undefined;
+}
+
+export function findQueuedRedemption(redemptionId: string): QueuedSongRequest | undefined {
+  const row = getDb()
+    .prepare(`SELECT * FROM song_requests WHERE json_extract(redemption_json, '$.redemptionId') = ?
+      ORDER BY id LIMIT 1`)
+    .get(redemptionId) as SongRequestRow | undefined;
   return row ? rowToRequest(row) : undefined;
 }
 

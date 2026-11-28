@@ -9,7 +9,7 @@ import { fetchSpotifyTrackDetails, type SpotifyTrackDetails } from './spotifyPro
 import { searchSpotifyTrackByText } from './spotifySearch.ts';
 import { fetchYandexTrackDetails, fetchYandexFullDownloadInfo, yandexPlayUri, searchYandexTrackByText } from './yandexMusicProvider.ts';
 import { checkFollowerEligibility } from '../integrations/twitch/followerCheck.ts';
-import { enqueueSongRequest } from '../db/musicQueue.ts';
+import { enqueueSongRequest, type NewSongRequest } from '../db/musicQueue.ts';
 import { formatTrackTitle } from './trackFormat.ts';
 import { isRequestsPaused } from './requestsGate.ts';
 import type { ChatMessageEvent } from '../core/events.ts';
@@ -82,7 +82,7 @@ export interface SongRequester {
   login: string;
   displayName: string;
   isBroadcaster: boolean;
-  redemption?: import('../core/events.ts').RewardRedeemedEvent;
+  redemption?: NewSongRequest['redemption'];
 }
 
 export interface SongRequestOptions {
@@ -213,6 +213,10 @@ export async function processSongRequest(
       return rejected('заказ по ссылке на Яндекс Музыку сейчас недоступен');
     }
     return handleYandexRequest(parsed.trackId, requester, mention, cfg.yandex.token, fetchImpl);
+  }
+
+  if (parsed.type === 'yandex-album') {
+    return rejected('это ссылка на альбом Яндекс Музыки. Открой нужный трек и скопируй ссылку на него');
   }
 
   if (looksLikeRequestLink(arg)) {
@@ -393,7 +397,7 @@ async function handleYandexRequest(
   const hasFullAudio = details.available && Boolean(await fetchYandexFullDownloadInfo(trackId, token, fetchImpl));
   if (!hasFullAudio) {
     logger.info('music', `Яндекс: трек ${trackId} отклонён: ${details.available ? 'нет полного mp3 (только превью или неподдерживаемый формат)' : 'available=false'}`);
-    return { queued: false, replyText: `${mention} этот трек Яндекс Музыки недоступен для прослушивания` };
+    return { queued: false, replyText: `${mention} этот трек Яндекс Музыки недоступен для прослушивания. Попробуй другую версию или ссылку из другого сервиса` };
   }
 
   const { position } = enqueueSongRequest({

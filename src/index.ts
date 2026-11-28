@@ -2,6 +2,7 @@ import { config } from './core/config.ts';
 import { logger } from './core/logger.ts';
 import { initDb } from './db/index.ts';
 import { peekNextPending, markPlaying, markDone } from './db/musicQueue.ts';
+import { saveRedemptionDecision } from './db/redemptionDecisions.ts';
 import { TwitchChatClient } from './integrations/twitch/chatClient.ts';
 import { createTwitchUserTokenStore } from './integrations/twitch/twitchUserAuth.ts';
 import { getStreamViewerCount } from './integrations/twitch/streamInfo.ts';
@@ -155,7 +156,7 @@ const volume = new MpvVolume({ level: savedVolume, muted: getSetting('mpv.muted'
 const orchestrator = new PlaybackOrchestrator(
   spotifyController,
   createMpvPlayer(volume),
-  { peekNextPending, markPlaying, markDone },
+  { peekNextPending, markPlaying, markDone, saveRedemptionDecision },
   {
     peekNext: peekNextDefaultTrack,
     remove: removeDefaultTrack,

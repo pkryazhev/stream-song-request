@@ -30,6 +30,9 @@ export interface PendingRedemption {
   id: string;
   userName: string;
   userInput: string;
+  userId?: string;
+  userLogin?: string;
+  rewardTitle?: string;
 }
 
 const HELIX = 'https://api.twitch.tv/helix';
@@ -235,6 +238,7 @@ export async function listUnfulfilledRedemptions(
     url.searchParams.set('broadcaster_id', cfg.broadcasterId);
     url.searchParams.set('reward_id', rewardId);
     url.searchParams.set('status', 'UNFULFILLED');
+    url.searchParams.set('sort', 'OLDEST');
     url.searchParams.set('first', String(MAX_IDS_PER_REQUEST));
     if (cursor) url.searchParams.set('after', cursor);
 
@@ -243,10 +247,19 @@ export async function listUnfulfilledRedemptions(
       throw new Error(`Не удалось получить список активаций награды: ${await describeError(res)}`);
     }
     const data = (await res.json()) as {
-      data: Array<{ id: string; user_name: string; user_input: string }>;
+      data: Array<{ id: string; user_name: string; user_input: string; user_id?: string; user_login?: string; reward?: { title?: string } }>;
       pagination?: { cursor?: string };
     };
-    for (const r of data.data) result.push({ id: r.id, userName: r.user_name, userInput: r.user_input });
+    for (const r of data.data) {
+      result.push({
+        id: r.id,
+        userName: r.user_name,
+        userInput: r.user_input,
+        ...(r.user_id ? { userId: r.user_id } : {}),
+        ...(r.user_login ? { userLogin: r.user_login } : {}),
+        ...(r.reward?.title ? { rewardTitle: r.reward.title } : {}),
+      });
+    }
     cursor = data.data.length > 0 ? data.pagination?.cursor : undefined;
   } while (cursor);
   return result;

@@ -4,6 +4,8 @@ import { logger } from '../core/logger.ts';
 import { processSongRequest, describeLinkSources, describeTextSearch, type RequestHandlerConfig, type SongRequestOutcome } from './requestHandler.ts';
 import type { RewardRedeemedEvent } from '../core/events.ts';
 import type { RedemptionStatus } from '../integrations/twitch/channelPointsApi.ts';
+import { findQueuedRedemption } from '../db/musicQueue.ts';
+import { getRedemptionDecision, markRedemptionSynced, saveRedemptionDecision } from '../db/redemptionDecisions.ts';
 
 export interface PointsRequestHandlerConfig {
   request: RequestHandlerConfig;
@@ -22,12 +24,31 @@ function reply(text: string): void {
 
 /** Подписывает обработчик заказов за баллы канала на активации награды. */
 export function registerPointsRequestHandler(cfg: PointsRequestHandlerConfig, fetchImpl: typeof fetch = timedFetch): () => void {
+  const processing = new Set<string>();
+  const statusUpdates = new Map<string, Promise<void>>();
+  const setStatus = cfg.setRedemptionStatus;
+  cfg = {
+    ...cfg,
+    setRedemptionStatus(redemption, status) {
+      const id = redemption.redemptionId;
+      const active = statusUpdates.get(id);
+      if (active) return active;
+      const update = Promise.resolve().then(() => setStatus(redemption, status)).finally(() => statusUpdates.delete(id));
+      statusUpdates.set(id, update);
+      return update;
+    },
+  };
   const onRedeemed = (redemption: RewardRedeemedEvent): void => {
-    void handleRedemption(redemption, cfg, fetchImpl);
+    const id = redemption.redemptionId;
+    if (processing.has(id)) return;
+    processing.add(id);
+    void handleRedemption(redemption, cfg, fetchImpl)
+      .catch((err) => logger.error('music', `Ошибка обработки активации ${id}`, err))
+      .finally(() => processing.delete(id));
   };
   const onSettled = (e: { redemption: RewardRedeemedEvent; confirmed: boolean }): void => {
-    void cfg.setRedemptionStatus(e.redemption, e.confirmed ? 'FULFILLED' : 'CANCELED').catch((err) => {
-      logger.error('music', 'Не удалось обработать награду ' + e.redemption.redemptionId + ' — обработай вручную в Twitch', err);
+    void settleRedemption(cfg, e.redemption, e.confirmed ? 'FULFILLED' : 'CANCELED').catch((err) => {
+      logger.error('music', `Не удалось обновить статус активации ${e.redemption.redemptionId}`, err);
     });
   };
   eventBus.on('song.request_settled', onSettled);
@@ -36,6 +57,16 @@ export function registerPointsRequestHandler(cfg: PointsRequestHandlerConfig, fe
     eventBus.off('channel_points.redeemed', onRedeemed);
     eventBus.off('song.request_settled', onSettled);
   };
+}
+
+async function settleRedemption(cfg: PointsRequestHandlerConfig, redemption: RewardRedeemedEvent, status: RedemptionStatus): Promise<void> {
+  const id = redemption.redemptionId;
+  saveRedemptionDecision(id, status);
+  const decision = getRedemptionDecision(id)!;
+  if (decision.synced) return;
+  await cfg.setRedemptionStatus(redemption, decision.status);
+  markRedemptionSynced(id);
+  logger.info('music', `Активация ${id}: Twitch подтвердил статус ${decision.status}`);
 }
 
 /**
@@ -53,6 +84,21 @@ export async function handleRedemption(
   cfg: PointsRequestHandlerConfig,
   fetchImpl: typeof fetch = timedFetch,
 ): Promise<void> {
+  const id = redemption.redemptionId;
+  const decision = getRedemptionDecision(id);
+  if (decision) {
+    await settleRedemption(cfg, redemption, decision.status);
+    return;
+  }
+  const queued = findQueuedRedemption(id);
+  if (queued) {
+    if (queued.redemption?.free) await settleRedemption(cfg, redemption, 'CANCELED');
+    else if (queued.provider === 'spotify') await settleRedemption(cfg, redemption, 'FULFILLED');
+    else if (queued.status === 'done') await settleRedemption(cfg, redemption, 'CANCELED');
+    return;
+  }
+
+  logger.info('music', `Получена активация ${id} (${redemption.userLogin})`);
   const requester = {
     userId: redemption.userId,
     login: redemption.userLogin,
@@ -61,11 +107,11 @@ export async function handleRedemption(
   };
 
   const free = await isFreeRequest(redemption, requester.isBroadcaster, cfg);
-  const paidRequester = { ...requester, redemption: free ? undefined : redemption };
+  const pointsRequester = { ...requester, redemption: free ? { ...redemption, free: true } : redemption };
   let outcome: SongRequestOutcome;
   try {
     outcome = await processSongRequest(
-      paidRequester,
+      pointsRequester,
       redemption.userInput,
       cfg.request,
       {
@@ -82,6 +128,8 @@ export async function handleRedemption(
     };
   }
 
+  logger.info('music', `Активация ${id}: ${outcome.queued ? 'заказ добавлен в очередь' : 'заказ отклонён'} (${outcome.replyText})`);
+
   if (outcome.queued && !free && outcome.provider !== 'spotify') {
     reply(outcome.replyText);
     return;
@@ -90,13 +138,13 @@ export async function handleRedemption(
   const status: RedemptionStatus = outcome.queued && !free ? 'FULFILLED' : 'CANCELED';
   let statusUpdated = true;
   try {
-    await cfg.setRedemptionStatus(redemption, status);
+    await settleRedemption(cfg, redemption, status);
   } catch (err) {
     statusUpdated = false;
     logger.error(
       'music',
       `Не удалось отметить активацию награды ${redemption.redemptionId} (${redemption.userName}) как ${status} — ` +
-        'её можно обработать вручную в очереди запросов наград на Twitch',
+        'повторю при сверке очереди наград Twitch',
       err,
     );
   }
@@ -104,7 +152,7 @@ export async function handleRedemption(
   if ((outcome.queued && !free) || statusUpdated) {
     reply(outcome.replyText);
   } else {
-    reply(`${outcome.replyText} (баллы не удалось вернуть автоматически — стример вернёт их вручную)`);
+    reply(`${outcome.replyText} (Twitch пока не подтвердил возврат баллов. Бот попробует ещё раз)`);
   }
 }
 

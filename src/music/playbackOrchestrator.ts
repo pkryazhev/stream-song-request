@@ -5,6 +5,7 @@ import { playSpotifyTrack, type SpotifyPlayerApi } from './spotifyTrackPlayer.ts
 import type { QueuedSongRequest } from '../db/musicQueue.ts';
 import type { DefaultTrack, NewDefaultTrack } from '../db/defaultTracks.ts';
 import type { SongProvider } from '../core/events.ts';
+import type { RedemptionStatus } from '../integrations/twitch/channelPointsApi.ts';
 
 /** Что оркестратору нужно от Spotify: запуск/опрос трека (плеер), очередь и пауза. */
 export interface SpotifyPlaybackLike extends SpotifyPlayerApi {
@@ -29,6 +30,7 @@ export interface QueueLike {
   peekNextPending(): QueuedSongRequest | undefined;
   markPlaying(id: number): void;
   markDone(id: number): void;
+  saveRedemptionDecision?(redemptionId: string, status: RedemptionStatus): void;
 }
 
 /** Таблица треков дефолтного плейлиста (db/defaultTracks.ts). */
@@ -424,6 +426,8 @@ export class PlaybackOrchestrator {
   /** Играет один трек до конца. false — воспроизведение не удалось. */
   private async play(item: Item): Promise<boolean> {
     const { track } = item;
+    const redemptionId = item.kind === 'request' ? item.track.redemption?.redemptionId : undefined;
+    const redemptionLabel = redemptionId ? ` [активация ${redemptionId}]` : '';
     const queued = item === this.queuedNext;
     if (queued) this.queuedNext = null;
     if (item.kind === 'request') this.requests.markPlaying(item.track.id);
@@ -438,7 +442,7 @@ export class PlaybackOrchestrator {
     });
     logger.info(
       'playback',
-      `${item.kind === 'request' ? 'Играет заказ' : 'Играет дефолтный плейлист'}: "${track.title}" (${track.provider}, ${track.playUri})`,
+      `${item.kind === 'request' ? 'Запускаю заказ' : 'Играет дефолтный плейлист'}${redemptionLabel}: "${track.title}" (${track.provider}, ${track.playUri})`,
     );
     if (item.kind === 'default' && this.stream) {
       this.stream.trackStarted(track);
@@ -449,9 +453,15 @@ export class PlaybackOrchestrator {
     const settle = (confirmed: boolean): void => {
       if (settled) return;
       settled = true;
-      if (item.kind === 'request' && track.provider !== 'spotify' && item.track.redemption) {
+      if (item.kind === 'request' && track.provider !== 'spotify' && item.track.redemption && !item.track.redemption.free) {
+        this.requests.saveRedemptionDecision?.(item.track.redemption.redemptionId, confirmed ? 'FULFILLED' : 'CANCELED');
         eventBus.emit('song.request_settled', { redemption: item.track.redemption, confirmed });
       }
+    };
+    const onStarted = (): void => {
+      if (this.current !== current || this.stopped || current.startedAt !== null) return;
+      current.startedAt = Date.now();
+      if (item.kind === 'request') logger.info('playback', `Играет заказ${redemptionLabel}: "${track.title}"`);
     };
     let ok = true;
     let prepareTimer: ReturnType<typeof setTimeout> | undefined;
@@ -464,16 +474,14 @@ export class PlaybackOrchestrator {
           pollIntervalMs: this.cfg.pollIntervalMs,
           queued,
           startupTimeoutMs: this.cfg.spotifyStartupMs,
-          onStarted: () => { if (this.current === current && !this.stopped) current.startedAt = Date.now(); },
+          onStarted,
           prepareNext: () => this.queueNextSpotifyTrack(item),
           expected: { title: track.title, artist: track.author },
         });
       } else {
         await this.silenceSpotify();
         const mpvSession = this.mpv.play(track.playUri);
-        void mpvSession.audioStarted?.then(() => {
-          if (this.current === current && !this.stopped) current.startedAt = Date.now();
-        });
+        void mpvSession.audioStarted?.then(onStarted);
         void mpvSession.playbackConfirmed?.then(() => {
           if (this.current === current && !this.stopped) settle(true);
         });
@@ -494,9 +502,9 @@ export class PlaybackOrchestrator {
     } catch (err) {
       ok = false;
       if (track.provider === 'youtube' && err instanceof Error && /ERROR:\s*\[youtube\][^\r\n]*:\s*Video unavailable\b/i.test(err.message)) {
-        logger.error('playback', `Не удалось воспроизвести "${track.title}": видео недоступно на YouTube (${track.playUri}) — перехожу к следующему треку`);
+        logger.error('playback', `Не удалось воспроизвести "${track.title}"${redemptionLabel}: видео недоступно на YouTube (${track.playUri}) — перехожу к следующему треку`);
       } else {
-        logger.error('playback', `Ошибка воспроизведения "${track.title}" — перехожу к следующему треку`, err);
+        logger.error('playback', `Ошибка воспроизведения "${track.title}"${redemptionLabel} — перехожу к следующему треку`, err);
       }
     }
     settle(false);
