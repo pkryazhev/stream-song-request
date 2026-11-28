@@ -2,6 +2,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseIso8601DurationToSeconds, fetchYoutubeVideoDetails } from '../src/music/youtubeProvider.ts';
 
+test('YouTube network error identifies the endpoint without exposing the API key', async () => {
+  const fakeFetch: typeof fetch = async (input) => {
+    throw new TypeError(`fetch failed: ${input}`, { cause: { code: 'ENOTFOUND' } });
+  };
+  await assert.rejects(fetchYoutubeVideoDetails('abcdefghijk', 'secret-key', fakeFetch), (error: Error) => {
+    assert.match(error.message, /https:\/\/www\.googleapis\.com\/youtube\/v3\/videos.*ENOTFOUND.*Проверьте интернет-соединение/);
+    assert.doesNotMatch(error.message, /secret-key/);
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+});
+
 test('parseIso8601DurationToSeconds: минуты и секунды', () => {
   assert.equal(parseIso8601DurationToSeconds('PT10M13S'), 613);
 });
